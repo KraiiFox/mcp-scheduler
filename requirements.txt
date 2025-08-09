@@ -1,0 +1,5 @@
+mcp
+openai
+apscheduler
+uvicorn
+httpx
