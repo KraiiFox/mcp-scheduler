@@ -162,10 +162,10 @@ async def list_tasks() -> str:
     Lists all currently scheduled tasks.
     
     This tool retrieves and displays a list of all tasks that are waiting to be executed, along with their unique IDs and their next scheduled run time. This is useful for checking what is currently in the queue.
-    The output will be a list of tasks, with each line containing the task ID and its next run time.
+    The output will be a list of tasks, with each line containing the task ID, its next run time and its objective.
     Example output:
-    ID: task_e7402f8c, Next Run: 2025-08-12T14:30:00+00:00
-    ID: task_faa8529c, Next Run: 2025-08-13T09:00:00+00:00
+    ID: task_e7402f8c, Next Run: 2025-08-12T14:30:00+00:00, Objective: <objective>
+    ID: task_faa8529c, Next Run: 2025-08-13T09:00:00+00:00, Objective: <objective>
     """
     async with httpx.AsyncClient() as client:
         try:
