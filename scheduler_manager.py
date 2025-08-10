@@ -8,7 +8,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, List, Dict
 
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -45,6 +45,8 @@ scheduled_task_details = {}
 running_tasks = set()
 REMINDERS_FILE = "reminders.txt"
 
+discovered_formatted_tools: List[Dict] = []
+
 # --- Reminders Helper Functions ---
 def get_reminders_content() -> str:
     """Reads reminders from the persistent file."""
@@ -79,7 +81,7 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
     The core function that gets executed by the scheduler. It now tracks its running state
     and handles the %reminders% placeholder.
     """
-    global mcp_manager, running_tasks
+    global mcp_manager, running_tasks, discovered_formatted_tools
     
     if task_id in running_tasks:
         logging.warning(f"Task {task_id} is already running. Skipping this scheduled execution to prevent overlap.")
@@ -105,9 +107,10 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
     try:
         local_client = OpenAI(base_url=task_details["model_endpoint"], api_key=task_details["api_key"])
         
-        discovered_tools = await mcp_manager.discover_all_tools()
-        all_tools = [tool for server_tools in discovered_tools.values() if isinstance(server_tools, list) for tool in server_tools]
-        formatted_tools = [format_mcp_tool_for_model(tool) for tool in all_tools if tool]
+        #discovered_tools = await mcp_manager.discover_all_tools()
+        #all_tools = [tool for server_tools in discovered_tools.values() if isinstance(server_tools, list) for tool in server_tools]
+        #formatted_tools = [format_mcp_tool_for_model(tool) for tool in all_tools if tool]
+        formatted_tools = discovered_formatted_tools
         
         if not formatted_tools:
             logging.warning(f"Task {task_id}: No tools were discovered. The agent will proceed without tool capabilities.")
@@ -128,7 +131,7 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
             {"role": "system", "content": f"""You are an autonomous agent. Your goal is to complete the user's objective. Use the available tools step-by-step to gather information and execute actions. Only provide a final answer when the objective is fully met or if you determine it is impossible to complete. Do not ask for any kind of confirmation.
 
 There is no need to converse with the user, as you do not interact with the user. At the end of the task either, "Task completed successfully." or "Task failed: <reason>"
-If the user says to send them something, always use ntfy unless specified otherwise.
+When the user says to send them anything, ALWAYS send using notification unless specified otherwise.
 Do not assume anything about the user's knowledge or intentions. Always search for relevant information and context before making decisions.
 
 You have access to a set of tools to help you complete the objective. You can use only one tool per message, and you’ll receive the result of that tool in the next response. To complete a task, use tools step by step—each step should be guided by the outcome of the previous one.
@@ -158,8 +161,17 @@ User details:
 
             if response_message.tool_calls:
                 logging.info(f"Task {task_id}: Model requested {len(response_message.tool_calls)} tool(s).")
-                messages.append(response_message)
-                
+
+                tool_calls_list = [
+                    {"id": tc.id, "type": tc.type, "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                    for tc in response_message.tool_calls
+                ]
+
+                messages.append({
+                    "role": "assistant",
+                    "content": response_message.content,
+                    "tool_calls": tool_calls_list,
+                })
                 tool_calls_seen = set()
                 for tool_call in response_message.tool_calls:
                     function_name = tool_call.function.name
@@ -174,6 +186,7 @@ User details:
                         logging.info(f"Agent calling tool: '{function_name}' with args: {function_args}")
                         
                         result = await mcp_manager.call_tool(function_name, function_args)
+                        logging.info(f"Tool '{function_name}' executed successfully with result: {result}")
                         
                         messages.append({"tool_call_id": tool_call.id, "role": "tool", "name": function_name, "content": str(result)})
                         logging.info(f"Tool '{function_name}' executed successfully.")
@@ -197,6 +210,7 @@ User details:
                                     "Title": f"Task completed: {task_id}" if "completed" in final_content else "Task failed",
                                     "Tags": "white_check_mark" if "completed" in final_content else "triangular_flag_on_post",
                                 })
+                logging.info(messages)
                 logging.info(f"Task {task_id} completed successfully. Final result: {final_content}")
                 return
 
@@ -343,31 +357,43 @@ async def save_reminders_endpoint(request: Request) -> Response:
     return Response(status_code=204)
 
 
-# --- App Lifespan ---
 @asynccontextmanager
 async def lifespan(app: Starlette):
-    global mcp_manager
+    global mcp_manager, discovered_formatted_tools
     logging.info("Starting scheduler manager...")
+    
     # Initialize reminders file if it doesn't exist
     if not get_reminders_content():
         save_reminders_content("")
 
-    scheduler.start()
+    # Load MCP server configurations
     try:
         with open("mcp_servers.json", "r") as f:
-            config = json.load(f)
-            mcp_manager = MCPManager(config.get("mcpServers", {}))
-    except FileNotFoundError:
-        logging.warning("mcp_servers.json not found. External tools will be unavailable.")
-        mcp_manager = MCPManager({})
-    except Exception as e:
-        logging.error(f"Failed to initialize MCP Manager: {e}")
-        mcp_manager = MCPManager({})
+            server_configs = json.load(f).get("mcpServers", {})
+    except (FileNotFoundError, json.JSONDecodeError) as e:
+        logging.warning(f"Could not load mcp_servers.json: {e}. External tools will be unavailable.")
+        server_configs = {}
     
-    yield
-    
-    logging.info("Shutting down scheduler manager...")
-    scheduler.shutdown()
+    # Use the MCPManager as an async context manager
+    async with MCPManager(server_configs) as manager:
+        # Assign the connected manager to the global variable
+        mcp_manager = manager
+
+        # Discover tools once and cache them for all future task executions
+        logging.info("Performing one-time tool discovery at startup...")
+        all_tool_defs = manager.get_all_tool_definitions()
+        discovered_formatted_tools = [format_mcp_tool_for_model(tool) for tool in all_tool_defs if tool]
+        logging.info(f"Startup complete. Discovered and cached {len(discovered_formatted_tools)} tools.")
+        
+        scheduler.start()
+        
+        # Yield control to the running application. The manager remains connected.
+        yield
+        
+        # This part runs on shutdown
+        logging.info("Shutting down scheduler manager...")
+        scheduler.shutdown()
+    # --- CHANGE END ---
 
 # --- Starlette App ---
 app = Starlette(
