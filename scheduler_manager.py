@@ -25,7 +25,6 @@ from starlette.responses import JSONResponse, Response
 # --- Logging Setup ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-
 middleware = [
     Middleware(
         CORSMiddleware,
@@ -41,7 +40,24 @@ scheduler = AsyncIOScheduler()
 mcp_manager: Optional[MCPManager] = None
 # This will now store the full payload for editing purposes
 # Key: task_id, Value: full payload received from /schedule
-scheduled_task_details = {} 
+scheduled_task_details = {}
+# New globals for running tasks and reminders
+running_tasks = set()
+REMINDERS_FILE = "reminders.txt"
+
+# --- Reminders Helper Functions ---
+def get_reminders_content() -> str:
+    """Reads reminders from the persistent file."""
+    try:
+        with open(REMINDERS_FILE, "r") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+def save_reminders_content(content: str):
+    """Saves reminders to the persistent file."""
+    with open(REMINDERS_FILE, "w") as f:
+        f.write(content)
 
 def format_mcp_tool_for_model(mcp_tool) -> dict:
     """Converts an MCP Tool to the OpenAI format."""
@@ -60,11 +76,15 @@ def format_mcp_tool_for_model(mcp_tool) -> dict:
 
 async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
     """
-    The core function that gets executed by the scheduler, with support for multi-step tool chaining.
-    A 'max_tool_calls' limit is in place to prevent infinite loops.
-    Now prevents duplicate tool calls with the same arguments and tool name.
+    The core function that gets executed by the scheduler. It now tracks its running state
+    and handles the %reminders% placeholder.
     """
-    global mcp_manager
+    global mcp_manager, running_tasks
+    
+    if task_id in running_tasks:
+        logging.warning(f"Task {task_id} is already running. Skipping this scheduled execution to prevent overlap.")
+        return
+
     logging.info(f"Executing task: {task_id}")
     task_info = scheduled_task_details.get(task_id)
 
@@ -81,6 +101,7 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
         logging.error("MCP Manager not initialized. Cannot execute task.")
         return
 
+    running_tasks.add(task_id)
     try:
         local_client = OpenAI(base_url=task_details["model_endpoint"], api_key=task_details["api_key"])
         
@@ -92,11 +113,23 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
             logging.warning(f"Task {task_id}: No tools were discovered. The agent will proceed without tool capabilities.")
 
         current_time = datetime.now().strftime("%d/%b/%Y %H:%M")
+        
+        # Handle %reminders% placeholder
+        objective = task_details["objective"]
+        if "%reminders%" in objective:
+            reminders_text = get_reminders_content()
+            if reminders_text:
+                formatted_reminders = f"\n\n--- IMPORTANT REMINDERS ---\n{reminders_text}\n---------------------------\n"
+                objective = objective.replace("%reminders%", formatted_reminders)
+            else:
+                objective = objective.replace("%reminders%", "") # Remove placeholder if no reminders exist
+
         messages = [
             {"role": "system", "content": f"""You are an autonomous agent. Your goal is to complete the user's objective. Use the available tools step-by-step to gather information and execute actions. Only provide a final answer when the objective is fully met or if you determine it is impossible to complete. Do not ask for any kind of confirmation.
 
 There is no need to converse with the user, as you do not interact with the user. At the end of the task either, "Task completed successfully." or "Task failed: <reason>"
 If the user says to send them something, always use ntfy unless specified otherwise.
+Do not assume anything about the user's knowledge or intentions. Always search for relevant information and context before making decisions.
 
 You have access to a set of tools to help you complete the objective. You can use only one tool per message, and you’ll receive the result of that tool in the next response. To complete a task, use tools step by step—each step should be guided by the outcome of the previous one.
 Tool Usage Rules:
@@ -108,7 +141,7 @@ User details:
 - Username: {getpass.getuser()} 
 - OS: {platform.system()}
 - Current date time: {current_time}"""},
-            {"role": "user", "content": task_details["objective"]},
+            {"role": "user", "content": objective}, # Use the potentially modified objective
         ]
 
         for i in range(max_tool_calls):
@@ -119,13 +152,6 @@ User details:
                 messages=messages,
                 tools=formatted_tools if formatted_tools else None,
                 tool_choice="auto" if formatted_tools else None,
-                temperature=0.6,
-                top_p=0.95,
-                extra_body={
-                    "top_k": 20,
-                    "min_p": 0.00,
-                    "presence_penalty": 1.0,
-                }
             )
 
             response_message = response.choices[0].message
@@ -134,7 +160,6 @@ User details:
                 logging.info(f"Task {task_id}: Model requested {len(response_message.tool_calls)} tool(s).")
                 messages.append(response_message)
                 
-                # Track duplicates only within this message
                 tool_calls_seen = set()
                 for tool_call in response_message.tool_calls:
                     function_name = tool_call.function.name
@@ -163,21 +188,15 @@ User details:
                         messages.append({"tool_call_id": tool_call.id, "role": "tool", "name": function_name, "content": error_msg})
                 
                 continue
-
             else:
                 final_content = response_message.content
-
-                # Remove <think> tags.
                 final_content = re.sub(r"<think>(.*?)</think>", "", final_content, flags=re.DOTALL).strip()
-
-                # POST result to https://ntfy.f0x.gay using requests.
                 requests.post("https://ntfy.f0x.gay/ai_task_results",
                                 data=final_content,
                                 headers={
                                     "Title": f"Task completed: {task_id}" if "completed" in final_content else "Task failed",
                                     "Tags": "white_check_mark" if "completed" in final_content else "triangular_flag_on_post",
                                 })
-
                 logging.info(f"Task {task_id} completed successfully. Final result: {final_content}")
                 return
 
@@ -185,18 +204,15 @@ User details:
 
     except Exception as e:
         logging.error(f"A critical error occurred during the execution of task {task_id}: {e}", exc_info=True)
+    finally:
+        running_tasks.discard(task_id)
+        logging.info(f"Task {task_id} finished. Removed from running tasks set.")
     
 def _prepare_job_params(task_id: str, payload: dict) -> dict:
-    """
-    Helper function to create the parameter dict for scheduler.add_job.
-    This function now correctly handles the difference between DateTrigger and CronTrigger.
-    """
+    """Helper function to create the parameter dict for scheduler.add_job."""
     incoming_params = payload['schedule_params']
-    
-    # The frontend now sends the schedule_type ('once', 'daily', etc.) as the trigger
     schedule_type = incoming_params.get('trigger')
 
-    # This is the dictionary we will build and return
     job_params = {
         'id': task_id,
         'func': execute_scheduled_task,
@@ -207,33 +223,22 @@ def _prepare_job_params(task_id: str, payload: dict) -> dict:
     if schedule_type == 'once':
         job_params['trigger'] = 'date'
         now = datetime.now()
-        run_date = now  # Default to "run now"
+        run_date = now
 
-        # If a specific time was provided, calculate the future datetime
         if incoming_params.get('hour') is not None and incoming_params.get('minute') is not None:
-            hour = incoming_params['hour']
-            minute = incoming_params['minute']
-            
-            # Create the datetime object for today at the specified time
+            hour, minute = incoming_params['hour'], incoming_params['minute']
             run_date = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-
-            # If that time has already passed for today, schedule it for tomorrow
             if run_date < now:
                 run_date += timedelta(days=1)
         
         job_params['run_date'] = run_date
-
-    else: # This handles 'hourly', 'daily', 'weekly', 'monthly'
+    else:
         job_params['trigger'] = 'cron'
-        # Copy only the valid cron arguments from the incoming payload
         for key in ['minute', 'hour', 'day', 'day_of_week']:
             if key in incoming_params and incoming_params[key] is not None:
-                # Special case for hourly: frontend sends hour/minute, but we only need minute.
                 if schedule_type == 'hourly' and key == 'hour':
                     continue
                 job_params[key] = incoming_params[key]
-        
-        # For hourly tasks, if no minute is specified, default to the start of the hour
         if schedule_type == 'hourly' and 'minute' not in job_params:
             job_params['minute'] = 0
 
@@ -247,7 +252,7 @@ async def schedule_task_endpoint(request: Request) -> JSONResponse:
     try:
         job_params = _prepare_job_params(task_id, payload)
         job = scheduler.add_job(**job_params)
-        scheduled_task_details[task_id] = payload # Store the full payload
+        scheduled_task_details[task_id] = payload
         logging.info(f"Scheduled task {task_id}. Next run: {job.next_run_time}")
         return JSONResponse({"status": "success", "task_id": task_id})
     except ValueError as e:
@@ -264,17 +269,15 @@ async def update_task_endpoint(request: Request) -> Response:
     payload = await request.json()
 
     try:
-        # First, remove the old job from the scheduler
         scheduler.remove_job(task_id)
     except JobLookupError:
-        logging.warning(f"Job {task_id} not found in scheduler during update, but proceeding to add new job.")
-        pass # Job might have already run (if 'once') but we still want to re-schedule it.
+        logging.warning(f"Job {task_id} not found in scheduler during update, proceeding to add new job.")
+        pass
     
     try:
-        # Now, add the new job with the same ID
         job_params = _prepare_job_params(task_id, payload)
         job = scheduler.add_job(**job_params)
-        scheduled_task_details[task_id] = payload # Update the stored details
+        scheduled_task_details[task_id] = payload
         logging.info(f"Updated task {task_id}. Next run: {job.next_run_time}")
         return JSONResponse({"status": "success", "task_id": task_id})
     except ValueError as e:
@@ -284,17 +287,15 @@ async def update_task_endpoint(request: Request) -> Response:
         return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
 
 async def list_tasks_endpoint(request: Request) -> JSONResponse:
-    if not scheduler.get_jobs():
-        return JSONResponse([])
     tasks_list = []
     for job in scheduler.get_jobs():
         task_details = scheduled_task_details.get(job.id, {}).get("task_details", {})
         tasks_list.append({
             "id": job.id, 
             "next_run": job.next_run_time.isoformat() if job.next_run_time else None,
-            "objective": task_details.get("objective", "N/A") # Include objective
+            "objective": task_details.get("objective", "N/A")
         })
-    return JSONResponse(tasks_list)
+    return JSONResponse(sorted(tasks_list, key=lambda x: x['next_run'] or ''))
 
 async def get_task_details_endpoint(request: Request) -> JSONResponse:
     task_id = request.path_params['task_id']
@@ -312,21 +313,45 @@ async def remove_task_endpoint(request: Request) -> Response:
         logging.info(f"Removed task {task_id}")
         return Response(status_code=204)
     except JobLookupError:
-        # If the job isn't in the scheduler but is in our details list, still remove it
         if task_id in scheduled_task_details:
              del scheduled_task_details[task_id]
              logging.info(f"Removed orphaned task details for {task_id}")
              return Response(status_code=204)
         return JSONResponse({"status": "error", "message": "Task not found"}, status_code=404)
-    except Exception as e:
-        logging.error(f"Error removing task {task_id}: {e}")
-        return JSONResponse({"status": "error", "message": str(e)}, status_code=500)
+
+async def list_running_tasks_endpoint(request: Request) -> JSONResponse:
+    """New endpoint to list currently executing tasks."""
+    tasks_list = []
+    for task_id in running_tasks:
+        task_details = scheduled_task_details.get(task_id, {}).get("task_details", {})
+        tasks_list.append({
+            "id": task_id,
+            "objective": task_details.get("objective", "N/A")
+        })
+    return JSONResponse(tasks_list)
+
+async def get_reminders_endpoint(request: Request) -> JSONResponse:
+    """New endpoint to get reminders."""
+    return JSONResponse({"content": get_reminders_content()})
+
+async def save_reminders_endpoint(request: Request) -> Response:
+    """New endpoint to save reminders."""
+    payload = await request.json()
+    content = payload.get("content", "")
+    save_reminders_content(content)
+    logging.info("Reminders have been updated.")
+    return Response(status_code=204)
+
 
 # --- App Lifespan ---
 @asynccontextmanager
 async def lifespan(app: Starlette):
     global mcp_manager
     logging.info("Starting scheduler manager...")
+    # Initialize reminders file if it doesn't exist
+    if not get_reminders_content():
+        save_reminders_content("")
+
     scheduler.start()
     try:
         with open("mcp_servers.json", "r") as f:
@@ -350,9 +375,12 @@ app = Starlette(
     routes=[
         Route("/schedule", schedule_task_endpoint, methods=["POST"]),
         Route("/tasks", list_tasks_endpoint, methods=["GET"]),
+        Route("/tasks/running", list_running_tasks_endpoint, methods=["GET"]),
         Route("/task/{task_id}", get_task_details_endpoint, methods=["GET"]),
         Route("/task/{task_id}", update_task_endpoint, methods=["PUT"]),
         Route("/task/{task_id}", remove_task_endpoint, methods=["DELETE"]),
+        Route("/reminders", get_reminders_endpoint, methods=["GET"]),
+        Route("/reminders", save_reminders_endpoint, methods=["POST"]),
     ],
     middleware=middleware,
 )
