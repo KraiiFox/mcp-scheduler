@@ -78,8 +78,8 @@ def format_mcp_tool_for_model(mcp_tool) -> dict:
 
 async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
     """
-    The core function that gets executed by the scheduler. It now tracks its running state
-    and handles the %reminders% placeholder.
+    The core function that gets executed by the scheduler. It now tracks its running state,
+    handles the %reminders% placeholder, and uses only the tools enabled for the task.
     """
     global mcp_manager, running_tasks, discovered_formatted_tools
     
@@ -107,17 +107,27 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
     try:
         local_client = OpenAI(base_url=task_details["model_endpoint"], api_key=task_details["api_key"])
         
-        #discovered_tools = await mcp_manager.discover_all_tools()
-        #all_tools = [tool for server_tools in discovered_tools.values() if isinstance(server_tools, list) for tool in server_tools]
-        #formatted_tools = [format_mcp_tool_for_model(tool) for tool in all_tools if tool]
-        formatted_tools = discovered_formatted_tools
-        
-        if not formatted_tools:
-            logging.warning(f"Task {task_id}: No tools were discovered. The agent will proceed without tool capabilities.")
+        # --- CHANGE START: Select tools for this specific task ---
+        enabled_tool_names = task_details.get("enabled_tools")
 
-        current_time = datetime.now().strftime("%d/%b/%Y %H:%M")
+        # If a list of tool names is provided and is not empty, filter the global list.
+        # Otherwise, default to all discovered tools.
+        if enabled_tool_names:
+            tools_for_this_run = [
+                tool for tool in discovered_formatted_tools 
+                if tool.get('function', {}).get('name') in enabled_tool_names
+            ]
+            logging.info(f"Task {task_id}: Executing with {len(tools_for_this_run)} specific tools.")
+        else:
+            tools_for_this_run = discovered_formatted_tools
+            logging.info(f"Task {task_id}: Executing with all {len(tools_for_this_run)} available tools (default).")
+
+        if not tools_for_this_run:
+            logging.warning(f"Task {task_id}: No tools were available for this run. The agent will proceed without tool capabilities.")
+        # --- CHANGE END ---
+
+        current_time = datetime.now().strftime("%A %d/%b/%Y %H:%M")
         
-        # Handle %reminders% placeholder
         objective = task_details["objective"]
         if "%reminders%" in objective:
             reminders_text = get_reminders_content()
@@ -125,7 +135,7 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
                 formatted_reminders = f"\n\n--- IMPORTANT REMINDERS ---\n{reminders_text}\n---------------------------\n"
                 objective = objective.replace("%reminders%", formatted_reminders)
             else:
-                objective = objective.replace("%reminders%", "") # Remove placeholder if no reminders exist
+                objective = objective.replace("%reminders%", "")
 
         messages = [
             {"role": "system", "content": f"""You are an autonomous agent. Your goal is to complete the user's objective. Use the available tools step-by-step to gather information and execute actions. Only provide a final answer when the objective is fully met or if you determine it is impossible to complete. Do not ask for any kind of confirmation.
@@ -144,7 +154,7 @@ User details:
 - Username: {getpass.getuser()} 
 - OS: {platform.system()}
 - Current date time: {current_time}"""},
-            {"role": "user", "content": objective}, # Use the potentially modified objective
+            {"role": "user", "content": objective},
         ]
 
         for i in range(max_tool_calls):
@@ -153,8 +163,8 @@ User details:
             response = local_client.chat.completions.create(
                 model=task_details["model_name"],
                 messages=messages,
-                tools=formatted_tools if formatted_tools else None,
-                tool_choice="auto" if formatted_tools else None,
+                tools=tools_for_this_run if tools_for_this_run else None,
+                tool_choice="auto" if tools_for_this_run else None,
             )
 
             response_message = response.choices[0].message
@@ -264,6 +274,7 @@ async def schedule_task_endpoint(request: Request) -> JSONResponse:
     task_id = f"task_{uuid.uuid4().hex[:8]}"
     
     try:
+        # We store the full payload, which now includes 'enabled_tools'
         job_params = _prepare_job_params(task_id, payload)
         job = scheduler.add_job(**job_params)
         scheduled_task_details[task_id] = payload
@@ -291,6 +302,7 @@ async def update_task_endpoint(request: Request) -> Response:
     try:
         job_params = _prepare_job_params(task_id, payload)
         job = scheduler.add_job(**job_params)
+        # The new payload, with potentially different enabled_tools, is saved.
         scheduled_task_details[task_id] = payload
         logging.info(f"Updated task {task_id}. Next run: {job.next_run_time}")
         return JSONResponse({"status": "success", "task_id": task_id})
@@ -303,11 +315,14 @@ async def update_task_endpoint(request: Request) -> Response:
 async def list_tasks_endpoint(request: Request) -> JSONResponse:
     tasks_list = []
     for job in scheduler.get_jobs():
-        task_details = scheduled_task_details.get(job.id, {}).get("task_details", {})
+        task_info = scheduled_task_details.get(job.id, {})
+        task_details = task_info.get("task_details", {})
         tasks_list.append({
             "id": job.id, 
             "next_run": job.next_run_time.isoformat() if job.next_run_time else None,
-            "objective": task_details.get("objective", "N/A")
+            "objective": task_details.get("objective", "N/A"),
+            # Include enabled_tools so frontend can be aware of it if needed
+            "enabled_tools": task_details.get("enabled_tools") 
         })
     return JSONResponse(sorted(tasks_list, key=lambda x: x['next_run'] or ''))
 
@@ -334,7 +349,6 @@ async def remove_task_endpoint(request: Request) -> Response:
         return JSONResponse({"status": "error", "message": "Task not found"}, status_code=404)
 
 async def list_running_tasks_endpoint(request: Request) -> JSONResponse:
-    """New endpoint to list currently executing tasks."""
     tasks_list = []
     for task_id in running_tasks:
         task_details = scheduled_task_details.get(task_id, {}).get("task_details", {})
@@ -345,16 +359,20 @@ async def list_running_tasks_endpoint(request: Request) -> JSONResponse:
     return JSONResponse(tasks_list)
 
 async def get_reminders_endpoint(request: Request) -> JSONResponse:
-    """New endpoint to get reminders."""
     return JSONResponse({"content": get_reminders_content()})
 
 async def save_reminders_endpoint(request: Request) -> Response:
-    """New endpoint to save reminders."""
     payload = await request.json()
     content = payload.get("content", "")
     save_reminders_content(content)
     logging.info("Reminders have been updated.")
     return Response(status_code=204)
+
+# --- CHANGE START: New endpoint to provide tools to the frontend ---
+async def list_available_tools_endpoint(request: Request) -> JSONResponse:
+    """New endpoint to list all discovered tools for the frontend UI."""
+    return JSONResponse(discovered_formatted_tools)
+# --- CHANGE END ---
 
 
 @asynccontextmanager
@@ -362,11 +380,9 @@ async def lifespan(app: Starlette):
     global mcp_manager, discovered_formatted_tools
     logging.info("Starting scheduler manager...")
     
-    # Initialize reminders file if it doesn't exist
     if not get_reminders_content():
         save_reminders_content("")
 
-    # Load MCP server configurations
     try:
         with open("mcp_servers.json", "r") as f:
             server_configs = json.load(f).get("mcpServers", {})
@@ -374,12 +390,9 @@ async def lifespan(app: Starlette):
         logging.warning(f"Could not load mcp_servers.json: {e}. External tools will be unavailable.")
         server_configs = {}
     
-    # Use the MCPManager as an async context manager
     async with MCPManager(server_configs) as manager:
-        # Assign the connected manager to the global variable
         mcp_manager = manager
 
-        # Discover tools once and cache them for all future task executions
         logging.info("Performing one-time tool discovery at startup...")
         all_tool_defs = manager.get_all_tool_definitions()
         discovered_formatted_tools = [format_mcp_tool_for_model(tool) for tool in all_tool_defs if tool]
@@ -387,13 +400,10 @@ async def lifespan(app: Starlette):
         
         scheduler.start()
         
-        # Yield control to the running application. The manager remains connected.
         yield
         
-        # This part runs on shutdown
         logging.info("Shutting down scheduler manager...")
         scheduler.shutdown()
-    # --- CHANGE END ---
 
 # --- Starlette App ---
 app = Starlette(
@@ -407,6 +417,9 @@ app = Starlette(
         Route("/task/{task_id}", remove_task_endpoint, methods=["DELETE"]),
         Route("/reminders", get_reminders_endpoint, methods=["GET"]),
         Route("/reminders", save_reminders_endpoint, methods=["POST"]),
+        # --- CHANGE START: Add the new /tools route ---
+        Route("/tools", list_available_tools_endpoint, methods=["GET"]),
+        # --- CHANGE END ---
     ],
     middleware=middleware,
 )
