@@ -1,4 +1,5 @@
 import asyncio
+import httpx
 import getpass
 import platform
 import uuid
@@ -14,7 +15,7 @@ import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.base import JobLookupError
 from mcp_integration import MCPManager
-from openai import OpenAI
+from openai import AsyncOpenAI
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.middleware import Middleware
@@ -38,8 +39,6 @@ middleware = [
 # --- Global Objects ---
 scheduler = AsyncIOScheduler()
 mcp_manager: Optional[MCPManager] = None
-# This will now store the full payload for editing purposes
-# Key: task_id, Value: full payload received from /schedule
 scheduled_task_details = {}
 # New globals for running tasks and reminders
 running_tasks = set()
@@ -105,9 +104,8 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
 
     running_tasks.add(task_id)
     try:
-        local_client = OpenAI(base_url=task_details["model_endpoint"], api_key=task_details["api_key"])
-        
-        # --- CHANGE START: Select tools for this specific task ---
+        local_client = AsyncOpenAI(base_url=task_details["model_endpoint"], api_key=task_details["api_key"])
+
         enabled_tool_names = task_details.get("enabled_tools")
 
         # If a list of tool names is provided and is not empty, filter the global list.
@@ -160,7 +158,7 @@ User details:
         for i in range(max_tool_calls):
             logging.info(f"Task {task_id}: Starting reasoning cycle {i + 1}/{max_tool_calls}.")
             
-            response = local_client.chat.completions.create(
+            response = await local_client.chat.completions.create(
                 model=task_details["model_name"],
                 messages=messages,
                 tools=tools_for_this_run if tools_for_this_run else None,
@@ -214,12 +212,13 @@ User details:
             else:
                 final_content = response_message.content
                 final_content = re.sub(r"<think>(.*?)</think>", "", final_content, flags=re.DOTALL).strip()
-                requests.post("https://ntfy.f0x.gay/ai_task_results",
-                                data=final_content,
-                                headers={
-                                    "Title": f"Task completed: {task_id}" if "completed" in final_content else "Task failed",
-                                    "Tags": "white_check_mark" if "completed" in final_content else "triangular_flag_on_post",
-                                })
+                async with httpx.AsyncClient() as client:
+                    await client.post("https://ntfy.f0x.gay/ai_task_results",
+                                      data=final_content,
+                                      headers={
+                                          "Title": f"Task completed: {task_id}" if "completed" in final_content else "Task failed",
+                                          "Tags": "white_check_mark" if "completed" in final_content else "triangular_flag_on_post",
+                                      })
                 logging.info(messages)
                 logging.info(f"Task {task_id} completed successfully. Final result: {final_content}")
                 return
