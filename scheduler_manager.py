@@ -124,7 +124,7 @@ async def execute_scheduled_task(task_id: str, max_tool_calls: int = 10):
             logging.warning(f"Task {task_id}: No tools were available for this run. The agent will proceed without tool capabilities.")
         # --- CHANGE END ---
 
-        current_time = datetime.now().strftime("%A %d/%b/%Y %H:%M")
+        current_time = datetime.now().strftime("%A %d/%b/%Y %H:%M %z")
         
         objective = task_details["objective"]
         if "%reminders%" in objective:

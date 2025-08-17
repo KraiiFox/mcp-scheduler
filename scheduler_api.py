@@ -22,7 +22,7 @@ async def schedule_task(
     day_of_week: Optional[str] = None,
     day: Optional[int] = None,
     model_endpoint: Optional[str] = "http://100.123.16.99:5000/v1",
-    model_name: Optional[str] = "gpt-4",
+    model_name: Optional[str] = "qwen3-4b",
     api_key: Optional[str] = "fox",
 ) -> str:
     """
